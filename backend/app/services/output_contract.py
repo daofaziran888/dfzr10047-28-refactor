@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.pipeline.verification_ledger import verification_ledger
 from app.services.base import BaseModuleService
+from app.services.quarantine_evidence import quarantine_evidence
 from app.store import store
 
 
@@ -33,6 +35,7 @@ class OutputContractService(BaseModuleService):
 
         校验前必须先确认坏行隔离与抽样复核都没有阻断该批次；
         任一前置阻断成立时契约直接判未通过并记录原因。
+        隔离阻断证据统一从共用链路读取，抽样驳回、列顺序与行数判断仍各自独立生效。
         """
         contract = self._find(contract_no)
         if contract is None:
@@ -84,37 +87,94 @@ class OutputContractService(BaseModuleService):
         return passed, failures, dict(contract)
 
     def _quarantine_block(self, intake_batch: str) -> tuple[bool, str]:
-        """未复核隔离行阻断契约。"""
-        rows = store.rows("row_quarantine")
-        # 批次记录里存的是关联投递批次，隔离行里存的是关联批次（同为投递批次编号）
-        candidates = {intake_batch}
-        for batch in store.rows("parse_batch"):
-            if batch.get("批次记录编号") == intake_batch:
-                candidates.add(str(batch.get("关联投递批次") or ""))
-        pending = [
-            r for r in rows
-            if r.get("关联批次") in candidates
-            and r.get("status") in ("已隔离", "复核中")
-        ]
-        if pending:
+        """未复核隔离行阻断契约：证据取自共用隔离阻断链路，不直接翻隔离表。"""
+        evidence = quarantine_evidence.blocking_evidence(intake_batch)
+        if evidence["blocked"]:
             return True, (
-                f"存在 {len(pending)} 行隔离未复核"
-                f"（行号 {[p.get('原始行号') for p in pending][:5]}），契约不得通过"
+                f"存在 {evidence['blocking_count']} 行隔离未复核"
+                f"（行号 {evidence['行号清单'][:5]}），契约不得通过"
             )
         return False, ""
 
     def _review_block(self, intake_batch: str) -> tuple[bool, str]:
-        """抽样复核驳回阻断契约。"""
-        candidates = {intake_batch}
-        for batch in store.rows("parse_batch"):
-            if batch.get("批次记录编号") == intake_batch:
-                candidates.add(str(batch.get("关联投递批次") or ""))
+        """抽样复核驳回阻断契约（独立于隔离阻断，隔离解除后仍单独生效）。"""
+        candidates = quarantine_evidence.resolve_intake_batches(intake_batch)
         for sample in store.rows("sample_review"):
             if sample.get("关联批次") in candidates and sample.get("status") == "已驳回":
                 return True, (
                     f"抽样复核已驳回（{sample.get('复核结论')}），契约不得通过"
                 )
         return False, ""
+
+    # ------------------------------------------------------------------
+    # 核验链路：投递号/解析号请求 → 暂停 → 回补后恢复 → 正式结论
+    # ------------------------------------------------------------------
+    def open_verification(self, request_no: str, contract_no: str,
+                          reference_kind: str, reference_no: str
+                          ) -> tuple[bool, str, dict[str, Any] | None]:
+        """发起核验：读取隔离阻断证据，存在阻断时请求暂停，无阻断则进入正常校验。"""
+        contract = self._find(contract_no)
+        if contract is None:
+            return False, f"契约 {contract_no} 不存在", None
+        batch_ref = str(contract.get("关联批次") or "")
+        evidence = quarantine_evidence.blocking_evidence(batch_ref)
+        ok, msg, request = verification_ledger.open_request(
+            request_no, evidence["归属投递批次"][0]
+            if evidence["归属投递批次"] else batch_ref,
+            reference_kind, reference_no, evidence["rows"])
+        if not ok:
+            return False, msg, (request.to_dict() if request else None)
+        if evidence["blocked"]:
+            verification_ledger.pause_request(
+                request_no, evidence["message"])
+            return False, (
+                f"核验请求 {request_no} 已暂停：{evidence['message']}"
+            ), request.to_dict()
+        request.next_step = "无隔离阻断，进入契约校验"
+        return True, f"核验请求 {request_no} 已登记，无隔离阻断", request.to_dict()
+
+    def resume_verification(self, request_no: str, contract_no: str,
+                            actual_columns: list[str], actual_rows: int,
+                            check_time: str) -> tuple[bool, list[str], dict[str, Any] | None]:
+        """回补后恢复第一次请求：按实际解析产物复验并写正式结论，同步待投递台账。"""
+        request = verification_ledger.get_request(request_no)
+        if request is None:
+            return False, [f"核验请求 {request_no} 不存在，需先发起核验"], None
+        if request.status == "已完成":
+            return False, [
+                f"核验请求 {request_no} 已写出正式结论，不得重复恢复"
+            ], None
+
+        passed, failures, contract = self.validate_batch(
+            contract_no, actual_columns, actual_rows, check_time)
+        evidence = quarantine_evidence.blocking_evidence(
+            str(contract.get("关联批次") if contract else ""))
+        review_blocked, _review_msg = self._review_block(
+            str(contract.get("关联批次") if contract else ""))
+        verification_ledger.resume_request(
+            request_no, evidence["rows"], review_blocked, passed,
+            failures, check_time)
+        self.sync_pending_deliver_ledger(contract_no, passed, failures, check_time)
+        return passed, failures, contract
+
+    def sync_pending_deliver_ledger(self, contract_no: str, passed: bool,
+                                    failures: list[str], check_time: str) -> int:
+        """把契约校验结论同步到该契约下的待投递台账（结果投递记录）。"""
+        synced = 0
+        for deliver in store.rows("result_deliver"):
+            if deliver.get("关联契约") != contract_no:
+                continue
+            if deliver.get("status") == "已送达":
+                # 已确认送达的回执不回写
+                continue
+            deliver["契约同步时间"] = check_time
+            deliver["契约回执"] = "通过" if passed else ";".join(failures)
+            if passed:
+                deliver["abnormal"] = False
+            else:
+                deliver["abnormal"] = True
+            synced += 1
+        return synced
 
     def contract_result_for_deliver(self, contract_no: str) -> tuple[bool, str]:
         """结果投递前置：只有已通过的契约才允许创建投递记录。"""

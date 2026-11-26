@@ -60,6 +60,24 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="supportsDetail"
+              class="link"
+              type="button"
+              :data-testid="`blocking-detail-${row.id}`"
+              @click="openBlockingDetail(row)"
+            >
+              阻断详情
+            </button>
+            <button
+              v-if="meta.key === 'row_quarantine' && !String(row['原始行号'] ?? '')"
+              class="link"
+              type="button"
+              :data-testid="`legacy-review-${row.id}`"
+              @click="openLegacyReview(row)"
+            >
+              候选定位
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -69,6 +87,20 @@
         </tr>
       </tbody>
     </table>
+
+    <BlockingDetailModal
+      :visible="detailVisible"
+      :batch-ref="detailBatchRef"
+      @close="detailVisible = false"
+    />
+
+    <LegacyReviewModal
+      :visible="legacyVisible"
+      :quarantine-no="legacyQuarantineNo"
+      :raw-lines="legacyRawLines"
+      @close="legacyVisible = false"
+      @resolved="onLegacyResolved"
+    />
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -104,6 +136,12 @@ import {
   runAction as applyAction,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
+import BlockingDetailModal from '@/views/BlockingDetailModal.vue'
+import LegacyReviewModal from '@/views/LegacyReviewModal.vue'
+import {
+  batchRefOfRow,
+  supportsBlockingDetail,
+} from '@/domain/quarantine-verification-api'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -115,6 +153,16 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+
+// 两个工作台共用的阻断详情：坏行隔离按「关联批次」，输出契约同样按「关联批次」
+const supportsDetail = computed(() => supportsBlockingDetail(meta.key))
+const detailVisible = ref(false)
+const detailBatchRef = ref('')
+
+// 无行号旧条目的候选定位弹窗
+const legacyVisible = ref(false)
+const legacyQuarantineNo = ref('')
+const legacyRawLines = ref<string[]>([])
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -129,6 +177,33 @@ const statusSummary = computed(() =>
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
+
+function openBlockingDetail(row: EntryRow) {
+  detailBatchRef.value = batchRefOfRow(meta.key, row)
+  detailVisible.value = Boolean(detailBatchRef.value)
+  if (!detailBatchRef.value) {
+    errorMessage.value = '该条目缺少批次引用，无法打开阻断详情'
+  }
+}
+
+function openLegacyReview(row: EntryRow) {
+  legacyQuarantineNo.value = String(row['隔离编号'] ?? '')
+  // 工作台把当前可见的原始行文本作为解析产物线索，真实候选以后端匹配为准
+  legacyRawLines.value = rows.value
+    .map((item) => String(item['原始行文本'] ?? ''))
+    .filter(Boolean)
+  const ownText = String(row['原始行文本'] ?? '')
+  if (ownText && !legacyRawLines.value.includes(ownText)) {
+    legacyRawLines.value.unshift(ownText)
+  }
+  legacyVisible.value = Boolean(legacyQuarantineNo.value)
+}
+
+async function onLegacyResolved(message: string) {
+  errorMessage.value = ''
+  window.alert(message)
+  await reload()
+}
 
 function resetFilters() {
   filters.value = {}

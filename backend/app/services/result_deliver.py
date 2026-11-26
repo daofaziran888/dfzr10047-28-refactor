@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.quarantine_evidence import quarantine_evidence
 from app.store import store
 
 
@@ -25,8 +26,52 @@ class ResultDeliverService(BaseModuleService):
                 return row
         return None
 
+    def historical_rejection_blocks(self, intake_batch: str) -> tuple[bool, str]:
+        """历史拒发只阻断同归属批次：不能把别的批次的拒发/隔离误用于本批次。
+
+        隔离阻断按共用证据链路取证，重复指纹只认本批次登记。
+        """
+        evidence = quarantine_evidence.blocking_evidence(intake_batch)
+        if evidence["blocked"]:
+            return True, (
+                f"批次 {intake_batch} 仍有 {evidence['blocking_count']} 项隔离阻断"
+                f"（{evidence['行号清单'][:5]}），不得投递"
+            )
+        for fp in store.rows("dup_fingerprint"):
+            if fp.get("关联批次") != intake_batch:
+                continue
+            disposition = fp.get("去重处置")
+            if disposition == "阻断投递":
+                return True, (
+                    f"批次 {intake_batch} 命中内容重复指纹"
+                    f"（重复批次 {fp.get('命中重复批次')}），不再触发投递"
+                )
+            if disposition == "待人工确认":
+                return True, (
+                    f"批次 {intake_batch} 结构指纹碰撞待人工确认，暂不投递"
+                )
+        return False, ""
+
+    def stop_duplicate_request(self, intake_batch: str, target_path: str) -> tuple[bool, str]:
+        """只有指向同目标位置的重复请求才停掉；历史拒发不跨批次、不跨目标误伤。"""
+        for deliver in store.rows(self.MODULE):
+            if deliver.get("目标位置") != target_path:
+                continue
+            if deliver.get("status") == "已送达":
+                return True, (
+                    f"目标位置 {target_path} 已有已送达记录 "
+                    f"{deliver.get('投递记录编号')}，重复请求停止"
+                )
+        # 同批次重复指纹才算重复请求，其他批次的历史记录不参与判定
+        for fp in store.rows("dup_fingerprint"):
+            if fp.get("关联批次") == intake_batch and fp.get("去重处置") == "阻断投递":
+                return True, (
+                    f"批次 {intake_batch} 重复请求已被指纹 {fp.get('指纹编号')} 停掉"
+                )
+        return False, ""
+
     def precheck_before_deliver(self, contract_no: str, intake_batch: str) -> tuple[bool, str]:
-        """投递前置校验：契约必须已通过，且指纹未判定重复。"""
+        """投递前置校验：契约必须已通过，且本批次指纹未判定重复。"""
         contract = next(
             (r for r in store.rows("output_contract") if r.get("契约编号") == contract_no),
             None)
@@ -82,6 +127,55 @@ class ResultDeliverService(BaseModuleService):
         }
         rows.append(entry)
         return True, f"投递记录 {deliver_no} 已创建（{row_count} 行 → {target_path}）", dict(entry)
+
+    def write_off_by_receipt(self, deliver_no: str, received_rows: int,
+                             receipt_time: str) -> tuple[bool, str, dict[str, Any] | None]:
+        """按真实收件回执核销已经写出的交付。
+
+        核销只认本记录的真实收件数：历史拒发不参与，已送达记录不覆盖，
+        收件数为 0 视为投递失败而不是核销。
+        """
+        record = self._find(deliver_no)
+        if record is None:
+            return False, f"投递记录 {deliver_no} 不存在", None
+        if record.get("status") == "已送达":
+            return False, (
+                f"投递记录 {deliver_no} 已按回执核销，交付结论不得被覆盖"
+            ), record
+
+        total_text = str(record.get("投递行数") or "0")
+        total = int(total_text) if total_text.isdigit() else 0
+        if received_rows <= 0:
+            return False, (
+                f"投递记录 {deliver_no} 真实收件 0 行，应按投递失败处理而非核销"
+            ), record
+        if total > 0 and received_rows > total:
+            return False, (
+                f"投递记录 {deliver_no} 真实收件 {received_rows} 行超过投递 {total} 行，"
+                f"回执不可信"
+            ), record
+
+        if total == 0 or received_rows >= total:
+            record["status"] = "已送达"
+            record["pending"] = False
+            record["abnormal"] = False
+            record["已送达行数"] = str(received_rows)
+            record["缺失行数"] = "0"
+            record["投递结论"] = f"按真实收件回执核销：{received_rows}/{total or received_rows} 行已收件"
+            record["投递时间"] = receipt_time
+            return True, record["投递结论"], dict(record)
+
+        missing = total - received_rows
+        record["status"] = "部分送达"
+        record["pending"] = True
+        record["abnormal"] = True
+        record["已送达行数"] = str(received_rows)
+        record["缺失行数"] = str(missing)
+        record["投递结论"] = (
+            f"按真实收件回执核销：{received_rows}/{total} 行已收件，缺失 {missing} 行待补投"
+        )
+        record["投递时间"] = receipt_time
+        return True, record["投递结论"], dict(record)
 
     def confirm_delivered(self, deliver_no: str, deliver_time: str) -> tuple[bool, str]:
         """确认送达：已送达记录不可再次改写，保证投递回执不可覆盖。"""
